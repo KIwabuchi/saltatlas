@@ -88,7 +88,8 @@ using neighbors_tbl = std::vector<std::vector<neighbor<id_t, dist_t>>>;
 /// \brief Calculate exact recall@k scores.
 /// Test result IDs must exist in ground truth.
 /// Distance values are ignored.
-/// \tparam T Element type.
+/// \tparam id_t ID type.
+/// \tparam dist_t Distance type.
 /// \param test_result Test result set.
 /// \param ground_truth Ground truth set.
 /// \param k Calculates recall@k.
@@ -139,7 +140,8 @@ inline std::vector<double> get_recall_scores(
 }
 
 /// \brief Calculate recall@k scores, considering only distances.
-/// \tparam T Element type.
+/// \tparam id_t ID type.
+/// \tparam dist_t Distance type.
 /// \param test_result Test result set.
 /// \param ground_truth Ground truth set.
 /// \param k Calculates recall@k.
@@ -149,7 +151,7 @@ template <typename id_t, typename dist_t>
 inline std::vector<double> get_recall_scores_with_only_distance(
     const neighbors_tbl<id_t, dist_t> &test_result,
     const neighbors_tbl<id_t, dist_t> &ground_truth, const std::size_t k,
-    const double epsilon = 1e-6) {
+    const dist_t epsilon = std::numeric_limits<dist_t>::epsilon() * 100) {
   if (ground_truth.size() != test_result.size()) {
     std::cerr << "#of ground truth and test result entries are different: "
               << test_result.size() << " != " << ground_truth.size()
@@ -179,9 +181,10 @@ inline std::vector<double> get_recall_scores_with_only_distance(
     const auto  max_distance = sorted_gt[k - 1].distance;
     std::size_t num_corrects = 0;
     for (std::size_t n = 0; n < k; ++n) {
-      num_corrects += (sorted_test[n].distance < max_distance ||
-                       detail::nearly_equal(sorted_test[n].distance,
-                                            max_distance, epsilon));
+      num_corrects +=
+          (sorted_test[n].distance < max_distance ||
+           detail::nearly_equal_relative(sorted_test[n].distance, max_distance,
+                                         epsilon, epsilon));
     }
 
     scores.push_back((double)num_corrects / (double)k * 100.0);
@@ -192,7 +195,8 @@ inline std::vector<double> get_recall_scores_with_only_distance(
 /// \brief Calculate recall@k scores, accepting distance ties.
 /// More than k ground truth neighbors are used in the recall calculation,
 /// if their distances are tied with k-th ground truth neighbor.
-/// \tparam T Element type.
+/// \tparam id_t ID type.
+/// \tparam dist_t Distance type.
 /// \param test_result Test result set.
 /// \param ground_truth Ground truth set.
 /// \param k Calculates recall@k.
@@ -202,7 +206,7 @@ template <typename id_t, typename dist_t>
 inline std::vector<double> get_recall_scores_with_distance_ties(
     const neighbors_tbl<id_t, dist_t> &test_result,
     const neighbors_tbl<id_t, dist_t> &ground_truth, const std::size_t k,
-    const double epsilon = 1e-6) {
+    const dist_t epsilon = std::numeric_limits<dist_t>::epsilon() * 100) {
   if (ground_truth.size() != test_result.size()) {
     std::cerr << "#of ground truth and test result entries are different: "
               << test_result.size() << " != " << ground_truth.size()
@@ -232,8 +236,8 @@ inline std::vector<double> get_recall_scores_with_distance_ties(
     std::unordered_set<id_t> true_id_set;
     const auto               max_distance = sorted_gt[k - 1].distance;
     for (std::size_t n = 0; n < sorted_gt.size(); ++n) {
-      if (n >= k &&
-          !detail::nearly_equal(sorted_gt[n].distance, max_distance, epsilon))
+      if (n >= k && !detail::nearly_equal_relative(
+                        sorted_gt[n].distance, max_distance, epsilon, epsilon))
         break;
       true_id_set.insert(sorted_gt[n].id);
     }

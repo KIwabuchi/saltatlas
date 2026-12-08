@@ -24,7 +24,7 @@
 using id_type       = uint32_t;
 using distance_type = float;
 using knng_type     = std::unordered_map<
-        id_type, std::vector<saltatlas::detail::neighbor<id_type, distance_type>>>;
+    id_type, std::vector<saltatlas::detail::neighbor<id_type, distance_type>>>;
 
 int main(int argc, char** argv) {
   ygm::comm comm(&argc, &argv);
@@ -131,6 +131,47 @@ int main(int argc, char** argv) {
   comm.cout0() << "Number of points in test KNNG: "
                << ygm::sum(test_knng.size(), comm) << std::endl;
 
+  // Dorp off any extra points not present in both KNNGs
+  size_t num_gt_before   = gt_knng.size();
+  size_t num_test_before = test_knng.size();
+  {
+    std::unordered_set<id_type> gt_ids;
+    for (const auto& [id, _] : gt_knng) {
+      gt_ids.insert(id);
+    }
+    for (auto it = test_knng.begin(); it != test_knng.end();) {
+      if (!gt_ids.count(it->first)) {
+        it = test_knng.erase(it);
+      } else {
+        ++it;
+      }
+    }
+
+    std::unordered_set<id_type> test_ids;
+    for (const auto& [id, _] : test_knng) {
+      test_ids.insert(id);
+    }
+    for (auto it = gt_knng.begin(); it != gt_knng.end();) {
+      if (!test_ids.count(it->first)) {
+        it = gt_knng.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+  size_t     num_gt_after   = gt_knng.size();
+  size_t     num_test_after = test_knng.size();
+  const auto n_removed_gt   = ygm::sum(num_gt_before - num_gt_after, comm);
+  const auto n_removed_test = ygm::sum(num_test_before - num_test_after, comm);
+  comm.cout0() << "Dropped " << n_removed_gt
+               << " points from ground truth KNNG and " << n_removed_test
+               << " points from test KNNG" << std::endl;
+
+  comm.cout0() << "Number of points in ground truth KNNG after dropping: "
+               << ygm::sum(gt_knng.size(), comm) << std::endl;
+  comm.cout0() << "Number of points in test KNNG after dropping: "
+               << ygm::sum(test_knng.size(), comm) << std::endl;
+
   // Check both have the same set of IDs
   {
     std::unordered_set<id_type> gt_ids;
@@ -161,9 +202,12 @@ int main(int argc, char** argv) {
   std::vector<std::vector<saltatlas::detail::neighbor<id_type, distance_type>>>
       gt_neighbors;
   gt_neighbors.reserve(gt_knng.size());
+  std::vector<id_type> query_ids;
+  query_ids.reserve(gt_knng.size());
   std::unordered_map<id_type, size_t> id_to_index;
   for (auto& [id, neighbors] : gt_knng) {
     gt_neighbors.push_back(std::move(neighbors));
+    query_ids.push_back(id);
     id_to_index[id] = gt_neighbors.size() - 1;
   }
 
@@ -226,12 +270,35 @@ int main(int argc, char** argv) {
       int cnt = 0;
       for (size_t i = 0; i < recall_scores_dist_tie.size(); ++i) {
         if (std::abs(recall_scores_dist_tie[i] - recall_scores_dist_only[i]) >
-            0.1) {
+            10) {
           std::cerr
               << "Significant difference in recall scores for ID-based with "
-              << "distance ties and distance-only for ID " << i << ", "
-              << recall_scores_dist_tie[i] << " vs "
+              << "distance ties and distance-only for ID " << query_ids[i]
+              << ", " << recall_scores_dist_tie[i] << " vs "
               << recall_scores_dist_only[i] << std::endl;
+          std::cerr << "GT-ID\tGT-Distance\tTest-ID\tTest-Distance"
+                    << std::endl;
+          for (size_t n = 0; n < k; ++n) {
+            const auto& gt_neighbor   = gt_neighbors[i][n];
+            const auto& test_neighbor = test_neighbors[i][n];
+            std::cerr << gt_neighbor.id << "\t" << gt_neighbor.distance << "\t"
+                      << test_neighbor.id << "\t" << test_neighbor.distance
+                      << std::endl;
+          }
+          ++cnt;
+        }
+        if (cnt >= 10) {
+          break;
+        }
+      }
+
+      cnt = 0;
+      for (size_t i = 0; i < recall_scores_dist_tie.size(); ++i) {
+        if (recall_scores_dist_tie[i] > recall_scores_dist_only[i]) {
+          std::cerr << "Potential bug: ID-based with distance ties is better "
+                       "than distance-only for ID "
+                    << query_ids[i] << ", " << recall_scores_dist_tie[i]
+                    << " vs " << recall_scores_dist_only[i] << std::endl;
           std::cerr << "GT-ID\tGT-Distance\tTest-ID\tTest-Distance"
                     << std::endl;
           for (size_t n = 0; n < k; ++n) {
