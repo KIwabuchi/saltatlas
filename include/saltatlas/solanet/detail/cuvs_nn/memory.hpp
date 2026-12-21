@@ -13,24 +13,25 @@
 #include "saltatlas/solanet/detail/cuvs_nn/utils.hpp"
 
 namespace saltatlas::solanet::cuvs_nn {
-// Basic utility functions for HIP/ROCM backend
+// CUDA pinned host buffers used for MPI transfers.
 template <typename T>
 T* allocate_cuda_host_memory(const size_t n_elements) {
-  // Allocate memory on CUDA device
   T* d_ptr = nullptr;
 
-  spdlog::trace("Allocating CUDA memory: {} GB", n_elements * sizeof(T) / 1e9);
+  spdlog::trace("Allocating CUDA pinned host memory: {} GB",
+                n_elements * sizeof(T) / 1e9);
   SOLANET_CUDA_CHECK(
       cudaHostAlloc(&d_ptr, n_elements * sizeof(T), cudaHostAllocDefault));
-  spdlog::trace("CUDA memory allocated at address: {}", (void*)d_ptr);
+  spdlog::trace("CUDA pinned host memory allocated at address: {}",
+                (void*)d_ptr);
   return d_ptr;
 }
 
 template <typename T>
 void free_cuda_host_memory(T* d_ptr) {
-  // Free memory on CUDA device
   if (d_ptr != nullptr) {
-    spdlog::trace("Freeing CUDA memory at address: {}", (void*)d_ptr);
+    spdlog::trace("Freeing CUDA pinned host memory at address: {}",
+                  (void*)d_ptr);
     SOLANET_CUDA_CHECK(cudaFreeHost(d_ptr));
   }
 }

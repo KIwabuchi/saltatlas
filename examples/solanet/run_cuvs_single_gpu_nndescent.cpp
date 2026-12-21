@@ -3,6 +3,10 @@
 //
 // SPDX-License-Identifier: MIT
 
+#ifndef SALTATLAS_SOLANET_CUVS
+#define SALTATLAS_SOLANET_CUVS
+#endif
+
 #include <unistd.h>
 #include <algorithm>
 #include <cstddef>
@@ -15,14 +19,15 @@
 #include <string>
 #include <vector>
 
-#include <cuda_runtime.h>
-#include <rmm/cuda_device.hpp>
+#include <cuvs/distance/distance.hpp>
+#include <cuvs/neighbors/cagra.hpp>
+#include <cuvs/neighbors/nn_descent.hpp>
 #include <rmm/mr/per_device_resource.hpp>
 #include <rmm/mr/pool_memory_resource.hpp>
 
 #include <saltatlas/dnnd/detail/utilities/file.hpp>
 #include <saltatlas/shm_knng_query/data_reader.hpp>
-#include <saltatlas/solanet/detail/cuvs_nn/common.hpp>
+#include <saltatlas/solanet/detail/utilities/raft_utils.hpp>
 #include <saltatlas/solanet/singleton_time_recorder.hpp>
 
 #include "l2_normalize_points.hpp"
@@ -290,7 +295,7 @@ int main(int argc, char* argv[]) {
                         points.num_dimensions());
   }
 
-  using namespace saltatlas::solanet::cuvs_nn;
+  using namespace saltatlas::solanet::raft_utils;
   raft::resources        host_res;
   raft::device_resources dev_res;
 
@@ -318,7 +323,7 @@ int main(int argc, char* argv[]) {
       cuvs::neighbors::cagra::graph_build_params::nn_descent_params(opt.k,
                                                                     dist_func);
   nnd_params.graph_degree              = opt.k;
-  nnd_params.intermediate_graph_degree = opt.k;
+  nnd_params.intermediate_graph_degree = opt.k * 1.5;
   nnd_params.return_distances          = true;
   nnd_params.max_iterations            = opt.max_iterations;
   nnd_params.termination_threshold     = opt.delta;

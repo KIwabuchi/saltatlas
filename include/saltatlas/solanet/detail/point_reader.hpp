@@ -12,9 +12,14 @@
 
 #include <ygm/comm.hpp>
 
-#include "saltatlas/common/data_reader.hpp"
 #include "saltatlas/common/point_store.hpp"
 #include "saltatlas/neo_dnnd/mpi.hpp"
+
+#if SOLANET_NO_YGM
+#include "saltatlas/common/data_reader_no_ygm.hpp"
+#else
+#include "saltatlas/common/data_reader.hpp"
+#endif
 
 namespace saltatlas::dn3detail {
 
@@ -25,11 +30,15 @@ inline point_store<id_type, std::vector<fe_type>> read_points(
     const std::function<int(const id_type& id)>& partitioner,
     const bool verbose, saltatlas::mpi::communicator& comm) {
   point_store<id_type, std::vector<fe_type>> pstore;
+#if SOLANET_NO_YGM
+  saltatlas::read_points(paths, format, verbose, partitioner, pstore, comm);
+#else
   {
     ygm::comm ygm_comm(comm.comm());
     saltatlas::read_points(paths, format, verbose, partitioner, pstore,
                            ygm_comm);
   }
+#endif
   return pstore;
 }
 }  // namespace saltatlas::dn3detail

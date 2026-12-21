@@ -33,9 +33,7 @@
 #include "saltatlas/solanet/detail/cuvs_nn/memory.hpp"
 #include "saltatlas/solanet/detail/cuvs_nn/utils.hpp"
 #elif defined(SALTATLAS_SOLANET_APU)
-#include "saltatlas/solanet/detail/apu_nn/memory.hpp"
-#include "saltatlas/solanet/detail/apu_nn/nndescent.hpp"
-#include "saltatlas/solanet/detail/apu_nn/search_knng_builder.hpp"
+#error "Only SALTATLAS_SOLANET_CUVS is supported"
 #endif
 
 namespace saltatlas::solanet::cuvs_nn {
@@ -244,7 +242,14 @@ class driver {
         m_query_result_nids.data_handle(), m_query_result_dists.data_handle());
   }
 
-  void reset() {}
+  void reset() {
+    m_local_queries.reset();
+    m_cached_query_ptr = nullptr;
+    m_target_points.reset();
+    m_target_index.reset();
+    m_query_result_nids.reset();
+    m_query_result_dists.reset();
+  }
 
  private:
   index_type priv_build_local_knng(const point_store_type& pstore,
@@ -273,6 +278,7 @@ class driver {
 
     cuvs::neighbors::nn_descent::index_params nnd_params(nnd_k,
                                                          m_cagra_dist_func);
+    nnd_params.graph_degree              = nnd_k;
     nnd_params.intermediate_graph_degree = nnd_k * 1.5;
     nnd_params.return_distances          = true;
     nnd_params.max_iterations            = nnd_k;
@@ -314,20 +320,52 @@ class driver {
                             const int frontier_size, const int query_k) {
     spdlog::trace("Copy query data to GPU");
     saltatlas::rec_time().start("Copy-query-data");
-    auto local_queries = slntrft::copy_to_dev(
-        slntrft::make_host_matrix_view(query_pstore.data(), query_pstore.size(),
-                                       query_pstore.dims()),
-        m_dev_res);
-    auto local_trg_pstore = slntrft::copy_to_dev(
+
+    // All searches in one build use the same local point store as queries.
+    // Keep its device copy across merge levels and target groups.
+    if (m_cached_query_ptr != query_pstore.data() ||
+        m_local_queries.n_rows() != query_pstore.size() ||
+        m_local_queries.n_cols() != query_pstore.dims()) {
+      m_local_queries = slntrft::copy_to_dev(
+          slntrft::make_host_matrix_view(
+              query_pstore.data(), query_pstore.size(), query_pstore.dims()),
+          m_dev_res);
+      m_cached_query_ptr = query_pstore.data();
+    }
+
+    // Reuse the device memory for target points if possible.
+    if (m_target_points.n_rows() < trg_pstore.size() ||
+        m_target_points.n_cols() != trg_pstore.dims()) {
+      m_target_points.reset();
+      m_target_points = slntrft::make_dev_matrix<fe_type>(
+          trg_pstore.size(), trg_pstore.dims(), m_dev_res);
+    }
+    slntrft::copy_to_dev(
+        m_target_points.view(),
         slntrft::make_host_matrix_view(trg_pstore.data(), trg_pstore.size(),
                                        trg_pstore.dims()),
         m_dev_res);
+
+    // Reuse the device memory for target index if possible.
+    if (m_target_index.n_rows() < trg_index.size() ||
+        m_target_index.n_cols() != trg_index.num_neighbors()) {
+      m_target_index.reset();
+      m_target_index = slntrft::make_dev_matrix<id_type>(
+          trg_index.size(), trg_index.num_neighbors(), m_dev_res);
+    }
+    slntrft::copy_to_dev(m_target_index.view(),
+                         slntrft::make_host_matrix_view(
+                             trg_index.neighbor_ids_data(), trg_index.size(),
+                             trg_index.num_neighbors()),
+                         m_dev_res);
+
     saltatlas::rec_time().stop();
 
-    const auto queries   = slntrft::make_const_matrix_view(local_queries);
+    const auto queries   = slntrft::make_const_matrix_view(m_local_queries);
     const auto n_queries = queries.extent(0);
-    const auto local_trg_pstore_view =
-        slntrft::make_const_matrix_view(local_trg_pstore);
+    const auto local_trg_pstore_view = slntrft::make_const_matrix_view(
+        slntrft::make_dev_matrix_view(m_target_points.data_handle(),
+                                      trg_pstore.size(), trg_pstore.dims()));
 
     if (m_query_result_nids.extent(0) != n_queries ||
         m_query_result_nids.extent(1) != static_cast<size_t>(query_k)) {
@@ -336,47 +374,6 @@ class driver {
       m_query_result_dists =
           slntrft::make_dev_matrix<dist_type>(n_queries, query_k, m_dev_res);
     }
-
-#if 0
-    // Diagnostic mode: keep the MPI merge path unchanged while replacing its
-    // approximate cross-group search with exact search. This is intentionally
-    // opt-in because its cost grows with queries * target points.
-    const auto* exact_search = std::getenv("SALTATLAS_SOLANET_EXACT_SEARCH");
-    if (exact_search != nullptr && exact_search[0] == '1') {
-      if constexpr (std::is_same_v<fe_type, float>) {
-        if (!m_logged_exact_search) {
-          spdlog::warn("Using exact cross-group search for diagnosis");
-          m_logged_exact_search = true;
-        }
-        cuvs::neighbors::brute_force::index_params index_params;
-        index_params.metric = m_cagra_dist_func;
-        auto exact_index = cuvs::neighbors::brute_force::build(
-            m_dev_res, index_params, local_trg_pstore_view);
-        auto exact_nids =
-            slntrft::make_dev_matrix<int64_t>(n_queries, query_k, m_dev_res);
-        cuvs::neighbors::brute_force::search_params search_params;
-        cuvs::neighbors::brute_force::search(
-            m_dev_res, search_params, exact_index, queries, exact_nids.view(),
-            m_query_result_dists.view());
-        gpu::cast_search_ids(m_query_result_nids.data_handle(),
-                             exact_nids.data_handle(), exact_nids.size(),
-                             m_dev_res);
-        raft::resource::sync_stream(m_dev_res);
-        return;
-      } else {
-        throw std::runtime_error(
-            "SALTATLAS_SOLANET_EXACT_SEARCH supports float features only.");
-      }
-    }
-#endif
-
-    auto local_trg_index =
-        slntrft::copy_to_dev(slntrft::make_host_matrix_view(
-                                 trg_index.neighbor_ids_data(),
-                                 trg_index.size(), trg_index.num_neighbors()),
-                             m_dev_res);
-    const auto local_trg_index_view =
-        slntrft::make_const_matrix_view(local_trg_index);
 
     // https://github.com/ROCm-DS/hipVS/blob/release/rocmds-25.10/cpp/include/cuvs/neighbors/cagra.hpp#L175
     cuvs::neighbors::cagra::search_params search_params;
@@ -388,21 +385,24 @@ class driver {
     search_params.team_size            = 8;
     search_params.algo = cuvs::neighbors::cagra::search_algo::SINGLE_CTA;
     search_params.max_iterations = trg_index.size();
-    // search_params.min_iterations = search_params.itopk_size * 2;
+    // search_params.min_iterations =
+    // search_params.itopk_size * 2;
 
     // CAGRA Index: dataset and knng
-    spdlog::trace("Const CAGRA index");
+    spdlog::trace("Construct CAGRA index");
     saltatlas::rec_time().start("Const-cagra-index");
-    using cagra_index_t = cuvs::neighbors::cagra::index<fe_type, id_type>;
-    cagra_index_t cagra_index =
-        priv_const_cagra_index(local_trg_pstore_view, local_trg_index_view);
+    using cagra_index_t       = cuvs::neighbors::cagra::index<fe_type, id_type>;
+    cagra_index_t cagra_index = priv_const_cagra_index(
+        local_trg_pstore_view, slntrft::make_const_matrix_view(m_target_index));
     raft::resource::sync_stream(m_dev_res);
     saltatlas::rec_time().stop();
 
     // spdlog::trace("Alloc query result buffers");
-    // auto result_nids = slntrft::make_dev_matrix<id_type>(n_queries, k,
+    // auto result_nids =
+    // slntrft::make_dev_matrix<id_type>(n_queries, k,
     // m_dev_res); auto result_dists =
-    //     slntrft::make_dev_matrix<dist_type>(n_queries, k, m_dev_res);
+    //     slntrft::make_dev_matrix<dist_type>(n_queries, k,
+    //     m_dev_res);
 
     spdlog::trace("Search");
     saltatlas::rec_time().start("Search");
@@ -415,16 +415,16 @@ class driver {
     // Show search performance in QPS (Queries Per Second)
     const double qps = n_queries / elapsed_sec;
     spdlog::trace(
-        "Search QPS: #of queries {} / Elapsed time: {:.3f} sec = {} QPS",
+        "Search QPS: #of queries {} / Elapsed time: {:.3f} "
+        "sec = {} QPS",
         n_queries, elapsed_sec, saltatlas::utility::add_comma_separators(qps));
     const double throughput = trg_index.size() * n_queries / elapsed_sec;
     spdlog::trace(
-        "(Search throughput: #of queries: {} X KNNG size: {}) / Elapsed time: "
+        "(Search throughput: #of queries: {} X KNNG size: "
+        "{}) / Elapsed time: "
         "{:.3f} sec = Throughput: {}",
         n_queries, trg_index.size(), elapsed_sec,
         saltatlas::utility::add_comma_separators(throughput));
-
-    // return std::make_pair(std::move(result_nids), std::move(result_dists));
   }
 
   cagra_index_t priv_const_cagra_index(
@@ -460,6 +460,10 @@ class driver {
 
   slntrft::d_matrix_type<id_type>   m_query_result_nids;
   slntrft::d_matrix_type<dist_type> m_query_result_dists;
+  slntrft::d_matrix_type<fe_type>   m_local_queries;
+  const fe_type*                    m_cached_query_ptr{nullptr};
+  slntrft::d_matrix_type<fe_type>   m_target_points;
+  slntrft::d_matrix_type<id_type>   m_target_index;
 };
 
 }  // namespace saltatlas::solanet::cuvs_nn

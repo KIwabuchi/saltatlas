@@ -5,6 +5,9 @@
 
 cmake_minimum_required(VERSION 3.29)
 
+# Export compile commands for tools like clang-tidy and clangd
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
 # ---------------------------------------------------------------------------- #
 # CMake policy
 # ---------------------------------------------------------------------------- #
@@ -74,6 +77,10 @@ set(CEREAL_FETCH_GIT
 # Link Boost UUID with libatomic fails on LC machines
 option(BOOST_UUID_LINK_LIBATOMIC "Link Boost UUID with libatomic" OFF)
 option(SALTATLAS_BUILD_TEST "Build the test" OFF)
+
+# Does not use YGM for SOLANET when enabled
+# This is a temporary option to work around the mvapich issue with YGM
+option(SOLANET_NO_YGM "Disable YGM for SOLANET" OFF)
 
 # Only do these if this is the main project, and not if it is included through
 # add_subdirectory
@@ -161,6 +168,10 @@ endif ()
 function(setup_cuvs_target target_name)
     target_include_directories(
             ${target_name} PUBLIC ${CUDAToolkit_INCLUDE_DIRS}
+    )
+    # Match nvcc's host compiler to the C++ compiler used for RAPIDS headers.
+    target_compile_options(${target_name} PRIVATE
+            $<$<COMPILE_LANGUAGE:CUDA>:-ccbin=${CMAKE_CXX_COMPILER}>
     )
     target_link_libraries(
             ${target_name}
@@ -427,6 +438,10 @@ if (SALTATLAS_MAIN_PROJECT)
             target_compile_options(
                     ${target_name} PRIVATE $<$<CONFIG:RelWithDebInfo>:-pg>
             )
+        endif ()
+
+        if (SOLANET_NO_YGM)
+            target_compile_definitions(${target_name} PUBLIC SOLANET_NO_YGM)
         endif ()
     endfunction()
 

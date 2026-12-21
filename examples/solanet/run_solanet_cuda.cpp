@@ -3,6 +3,13 @@
 //
 // SPDX-License-Identifier: MIT
 
+// Run example with srun command on Matrix cluster:
+// export OMP_NUM_THREADS=28 MV2_USE_ALIGNED_ALLOC=1
+// srun -n 4 -N 1 -G 4 --exclusive --ntasks-per-node=4 --cpus-per-task=28
+// --hint=nomultithread
+// --cpus-per-task is the key to controlling the number of CPU threads per task.
+// Without the option, srun assigns two CPU cores per task by default.
+
 #ifndef SALTATLAS_SOLANET_CUVS
 #define SALTATLAS_SOLANET_CUVS
 #endif
@@ -185,6 +192,7 @@ int main(int argc, char* argv[]) {
   signal(SIGSEGV, show_backtrace);
 #endif
 
+  setup_cuda_mpi_rma();
   int provided;
   ::MPI_Init_thread(&argc, &argv, MPI_THREAD_FUNNELED, &provided);
   {
@@ -212,14 +220,15 @@ int main(int argc, char* argv[]) {
     }
     comm.barrier();
 
+    set_omp_num_threads(comm, opt.verbose);
     if (opt.verbose) {
       opt.show(comm.cout0());
       comm.show_mpi_info();
-      show_omp_config(comm);
       show_common_config(comm);
     }
     comm.barrier();
 
+    spdlog::trace("Setup CUDA GPU");
     setup_cuda_gpu(comm, opt.verbose);
     comm.barrier();
 

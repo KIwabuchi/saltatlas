@@ -341,40 +341,41 @@ class basic_solanet_engine {
     spdlog::trace("Merge indices, {} to {} groups", m_comm.size(),
                   refine_final_n_groups);
 
-    spdlog::trace("Create MPI Wins");
+    spdlog::trace("Create MPI Wins for point store");
     rec_time().start("Create-MPI-Wins");
     auto pstore_comm = priv_create_mpi_win_for_pstore();
-    std::vector<id_type> mpi_index_nids;
+
+    spdlog::trace("Create MPI Wins for index");
+    decltype(m_nn_driver.alloc_recv_buf(1)) nid_recev_buf;
 #ifdef SALTATLAS_SOLANET_CUVS
-    // cuVS keeps the working index on the GPU. MPI's shared-memory RMA path
-    // requires an address that the peer process can read as host memory.
-    mpi_index_nids.resize(local_index_obj.nids.size());
-    m_nn_driver.copy_index_nids_to_host(local_index_obj,
-                                        mpi_index_nids.data());
+    nid_recev_buf = m_nn_driver.alloc_recv_buf(local_index_obj.nids.size() *
+                                               sizeof(id_type));
+    m_nn_driver.copy_index_nids_to_host(
+        local_index_obj, reinterpret_cast<id_type*>(nid_recev_buf.get()));
     auto index_comm = priv_create_mpi_win_for_index(
-        mpi_index_nids.data(), mpi_index_nids.size() * sizeof(id_type));
+        nid_recev_buf.get(), local_index_obj.nids.size() * sizeof(id_type));
 #else
-    auto index_comm  = priv_create_mpi_win_for_index(
+    auto index_comm = priv_create_mpi_win_for_index(
         local_index_obj.nids.data(),
         local_index_obj.nids.size() * sizeof(id_type));
 #endif
     m_comm.barrier();
     rec_time().stop();
 
-    spdlog::info("Start binary-tree-based kNNG refinement");
+    spdlog::trace("Start binary-tree-based kNNG refinement");
     rec_time().start("Binary-merge-tree-refinement");
-    priv_refine_knngs_binary_merge_tree(local_index_obj, pstore_comm,
-                                        index_comm, refine_final_n_groups,
-                                        mpi_index_nids);
+    priv_refine_knngs_binary_merge_tree(
+        local_index_obj, pstore_comm, index_comm, refine_final_n_groups,
+        reinterpret_cast<id_type*>(nid_recev_buf.get()));
     rec_time().stop();
 
     priv_show_dram_usage(__LINE__, false);
 
-    spdlog::info("Start group-based flat kNNG refinement");
+    spdlog::trace("Start group-based flat kNNG refinement");
     group_index_nid_type group_index_nids;
     rec_time().start("Merge-and-optimize-grouped-knng");
-    priv_merge_and_optimize_group_knng(local_index_obj, group_index_nids,
-                                       refine_final_n_groups, index_comm);
+    priv_merge_and_optimize_knngs_in_group(local_index_obj, group_index_nids,
+                                           refine_final_n_groups, index_comm);
     m_comm.barrier();
     rec_time().stop();
 
@@ -400,8 +401,8 @@ class basic_solanet_engine {
 
     // Next, do the same search-based refinement with each merged partioon
     // group without merge.
-    spdlog::info("Start flat kNNG refinement with #of groups {}",
-                 refine_final_n_groups);
+    spdlog::trace("Start flat kNNG refinement with #of groups {}",
+                  refine_final_n_groups);
     rec_time().start("Flat-knng-refinement");
     priv_refine_knngs_flat(master_index_obj, pstore_comm, group_index_comm,
                            refine_final_n_groups);
@@ -411,12 +412,17 @@ class basic_solanet_engine {
     pstore_comm.free();
   }
 
-  void priv_refine_knngs_binary_merge_tree(index_object_type& local_index_obj,
-                                           mpi::rdm_comm&     pstore_comm,
-                                           mpi::rdm_comm&     index_comm,
-                                           const int refine_final_n_groups,
-                                           [[maybe_unused]] std::vector<id_type>&
-                                               mpi_index_nids) {
+  void priv_refine_knngs_binary_merge_tree(
+      index_object_type& local_index_obj, mpi::rdm_comm& pstore_comm,
+      mpi::rdm_comm& index_comm, const int refine_final_n_groups,
+      [[maybe_unused]] id_type* const nid_recev_buf) {
+    if (m_comm.size() <= refine_final_n_groups) {
+      spdlog::trace(
+          "The number of MPI ranks is less than or equal to the number of "
+          "final groups requested. Skipping binary merge tree refinement.");
+      return;
+    }
+
     const int index_k = static_cast<int>(local_index_obj.nids.n_cols());
     // Ranks are paired according to a binary merge tree.
     // Each rank pulls KNNGs from all ranks in the pair partition.
@@ -435,8 +441,8 @@ class basic_solanet_engine {
       const size_t pair_n_points =
           std::accumulate(m_split_sizes.begin() + pair_rank_begin,
                           m_split_sizes.begin() + pair_rank_end, 0ULL);
-      spdlog::info("Merge index groups level {}, group size {}, #of groups {}",
-                   count, group_size, np);
+      spdlog::trace("Merge index groups level {}, group size {}, #of groups {}",
+                    count, group_size, np);
 
       rec_time().start("Allocate-recv-buffers-bt-merge");
       spdlog::trace("Allocate receive buffers for merging");
@@ -501,8 +507,8 @@ class basic_solanet_engine {
         query_result_id_offset = m_pid_offsets[pair_rank_begin] -
                                  m_pid_offsets[group_no * group_size];
       } else {
-        local_index_id_offset = m_pid_offsets[group_no * group_size] -
-                                m_pid_offsets[pair_rank_begin];
+        local_index_id_offset  = m_pid_offsets[group_no * group_size] -
+                                 m_pid_offsets[pair_rank_begin];
         query_result_id_offset = 0;
       }
       rec_time().start("Update-indices-with-qresults-bt-merge");
@@ -511,8 +517,7 @@ class basic_solanet_engine {
       rec_time().stop();
 
 #ifdef SALTATLAS_SOLANET_CUVS
-      m_nn_driver.copy_index_nids_to_host(local_index_obj,
-                                          mpi_index_nids.data());
+      m_nn_driver.copy_index_nids_to_host(local_index_obj, nid_recev_buf);
       index_comm.sync();
 #endif
 
@@ -522,12 +527,12 @@ class basic_solanet_engine {
     }
   }
 
-  auto priv_merge_and_optimize_group_knng(
+  auto priv_merge_and_optimize_knngs_in_group(
       index_object_type&    local_index_obj,
       group_index_nid_type& group_index_nids, const int refine_final_n_groups,
       mpi::rdm_comm& single_index_comm) {
-    // We first pull all knngs from other ranks in the same group then optimize
-    // it for query.
+    // Pull all knngs from other ranks in the same group then optimize it for
+    // query.
     const int    group_size       = m_comm.size() / refine_final_n_groups;
     const int    group_no         = m_comm.rank() / group_size;
     const int    group_begin_rank = group_no * group_size;
@@ -684,7 +689,7 @@ class basic_solanet_engine {
 
     /// Lambda for waiting for the pull to finish for a target group
     const auto wait_pull_for_target = [&](const refine_target_info& work) {
-      rec_time().start("Pull-pstore-index-refine");
+      rec_time().start("Wait-pstore-and-index");
       // Use wait_all() to allow MPI to make progress on all pending operations
       // simultaneously, preventing UCX timeouts when multiple ranks are waiting
       pstore_comm.wait_all();
@@ -1047,12 +1052,12 @@ void optimize_knng(knng_type& knng, const partitioner_type& partitioner,
       auto&                r_nids = g_r_nids.at(tid);
       std::vector<id_type> recv_nids;
       comm.sendrecv_arb_size_opt(pair_rank, std::move(r_nids[pair_rank]),
-                                                    recv_nids);
+                                 recv_nids);
 
       auto&                  r_dits = g_r_dits.at(tid);
       std::vector<dist_type> recv_dists;
       comm.sendrecv_arb_size_opt(pair_rank, std::move(r_dits[pair_rank]),
-                                                    recv_dists);
+                                 recv_dists);
       assert(recv_nids.size() == recv_dists.size() * 2);
 
       // Merge rKNNG to KNNG

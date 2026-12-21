@@ -179,8 +179,8 @@ inline void free_matrix(d_matrix_type<T>&       matrix,
 }
 
 template <typename MatrixViewT>
-auto copy_to_host(MatrixViewT matrix_view, raft::resources& host_res,
-                  raft::device_resources& dev_res) {
+inline auto copy_to_host(MatrixViewT matrix_view, raft::resources& host_res,
+                         raft::device_resources& dev_res) {
   using T       = std::remove_cv_t<typename MatrixViewT::element_type>;
   auto h_matrix = make_host_matrix<T>(matrix_view.extent(0),
                                       matrix_view.extent(1), host_res);
@@ -192,6 +192,16 @@ auto copy_to_host(MatrixViewT matrix_view, raft::resources& host_res,
   return h_matrix;
 }
 
+template <typename HMatrixViewT, typename DMatrixViewT>
+inline void copy_to_dev(DMatrixViewT d_matrix_view, HMatrixViewT h_matrix_view,
+                        raft::device_resources& dev_res) {
+  using T     = std::remove_cv_t<typename HMatrixViewT::element_type>;
+  auto stream = raft::resource::get_cuda_stream(dev_res);
+  raft::copy(d_matrix_view.data_handle(), h_matrix_view.data_handle(),
+             h_matrix_view.size(), stream);
+  raft::resource::sync_stream(dev_res, stream);
+}
+
 template <typename MatrixViewT>
 inline auto copy_to_dev(MatrixViewT             h_matrix_view,
                         raft::device_resources& dev_res) {
@@ -199,13 +209,7 @@ inline auto copy_to_dev(MatrixViewT             h_matrix_view,
   auto d_matrix = make_dev_matrix<T>(h_matrix_view.extent(0),
                                      h_matrix_view.extent(1), dev_res);
 
-  auto stream = raft::resource::get_cuda_stream(dev_res);
-  raft::copy(d_matrix.data_handle(), h_matrix_view.data_handle(),
-             h_matrix_view.size(), stream);
-  raft::resource::sync_stream(dev_res, stream);
-
-  // std::cout << "Copy to device done." << std::endl;
-
+  copy_to_dev(d_matrix.view(), h_matrix_view, dev_res);
   return d_matrix;
 }
 

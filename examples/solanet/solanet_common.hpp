@@ -6,13 +6,18 @@
 #pragma once
 
 #include <stddef.h>
+#include <sched.h>
 #include <unistd.h>
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <iostream>
 #include <memory>
 #include <random>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include <spdlog/sinks/ostream_sink.h>
@@ -72,6 +77,21 @@ using knng_type      = typename solanet_engine::sparse_knng_type;
 using neighbor_type  = typename solanet_engine::neighbor_type;
 using dist_func_type = distance::distance_function_type<fe_type, dist_type>;
 
+// Open MPI's RDMA with UCX fails on Matrix.
+// Workaround is to use the point-to-point RMA component by setting
+// OMPI_MCA_osc=pt2pt before MPI_Init.
+inline void setup_cuda_mpi_rma() {
+#if 0
+#if defined(SALTATLAS_SOLANET_CUVS) && defined(OMPI_MAJOR_VERSION)
+  if (std::getenv("OMPI_MCA_osc") == nullptr &&
+      setenv("OMPI_MCA_osc", "pt2pt", 0) != 0) {
+    std::perror("setenv OMPI_MCA_osc");
+    std::abort();
+  }
+#endif
+#endif
+}
+
 inline void setup_spdlog(std::ostream& os, const bool verbose = false) {
   auto ostream_sink = std::make_shared<spdlog::sinks::ostream_sink_mt>(os);
 
@@ -89,6 +109,8 @@ inline void setup_spdlog(std::ostream& os, const bool verbose = false) {
 #else
   spdlog::set_level(spdlog::level::info);
 #endif
+
+  spdlog::flush_on(spdlog::level::info);
 }
 
 inline void show_common_config(mpi::communicator& comm) {
@@ -170,11 +192,27 @@ void setup_cuda_gpu(mpi::communicator& comm, const bool verbose = false) {
   }
 
   if (verbose) {
+    std::string uuid_str;
+    for (int i = 0; i < 16; ++i) {
+      uuid_str += std::to_string(static_cast<int>(prop.uuid.bytes[i])) + " ";
+    }
+
     comm.cout() << " GPU " << gpu_id << " / " << device_count << ", "
                 << prop.name << ", "
-                << (float)prop.totalGlobalMem / (1ULL << 30) << " GB"
-                << std::endl;
+                << (float)prop.totalGlobalMem / (1ULL << 30)
+                << " GB. UUID: " << uuid_str << std::endl;
   }
+
+  // Initial pool size required to be a multiple of 256 bytes
+  const auto initial_pool_size =
+      (static_cast<size_t>(prop.totalGlobalMem * 0.8) / 256) * 256;
+  comm.cout0() << "Setting up RMM memory pool (80% of total GPU memory): "
+               << initial_pool_size / (1ULL << 30) << " GB" << std::endl;
+  auto rmm_memory_pool = rmm::mr::pool_memory_resource(
+      rmm::mr::get_current_device_resource_ref(), initial_pool_size);
+  rmm::mr::set_current_device_resource(
+      cuda::mr::any_resource<cuda::mr::device_accessible>{
+          std::move(rmm_memory_pool)});
 }
 #endif
 
@@ -199,19 +237,25 @@ inline void show_omp_config(mpi::communicator& comm) {
 // Set #of OpenMP threads per rank.
 inline void set_omp_num_threads(mpi::communicator& comm,
                                 const bool         verbose = false) {
-  const int max_threads = std::thread::hardware_concurrency();
-  if (max_threads == 0) {
-    comm.cerr0() << "Failed to get the number of hardware threads."
-                 << std::endl;
-    comm.abort();
+  // Honor an explicit OpenMP setting. Otherwise, avoid choosing more threads
+  // than the CPUs assigned to this process by the job launcher.
+  const char* omp_num_threads = std::getenv("OMP_NUM_THREADS");
+  if (omp_num_threads == nullptr || *omp_num_threads == '\0') {
+    const unsigned int max_threads = std::thread::hardware_concurrency();
+    if (max_threads == 0) {
+      comm.cerr0() << "Failed to get the number of hardware threads."
+                   << std::endl;
+      comm.abort();
+    }
+    int num_threads_per_rank =
+        std::max(1, static_cast<int>(max_threads) / comm.node_size());
+    cpu_set_t cpu_set;
+    if (sched_getaffinity(0, sizeof(cpu_set), &cpu_set) == 0) {
+      num_threads_per_rank =
+          std::min(num_threads_per_rank, CPU_COUNT(&cpu_set));
+    }
+    solanet::omp::set_num_threads(num_threads_per_rank);
   }
-  // Memo: just divide max_threads by comm.node_size() may not work on Tuo.
-  // num_threads_per_rank = 42 could be the max value.
-  const int num_threads_per_rank = max_threads / comm.node_size();
-  comm.barrier();
-
-  solanet::omp::set_num_threads(num_threads_per_rank);
-  comm.barrier();
   if (verbose) {
     show_omp_config(comm);
   }
