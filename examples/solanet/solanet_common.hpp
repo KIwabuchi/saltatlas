@@ -5,8 +5,8 @@
 
 #pragma once
 
-#include <stddef.h>
 #include <sched.h>
+#include <stddef.h>
 #include <unistd.h>
 #include <algorithm>
 #include <cstdio>
@@ -43,7 +43,7 @@
 #include "saltatlas/dnnd/detail/utilities/file.hpp"
 #include "saltatlas/dnnd/detail/utilities/omp.hpp"
 #include "saltatlas/dnnd/distance.hpp"
-#include "saltatlas/neo_dnnd/mpi.hpp"
+#include "saltatlas/solanet/mpi.hpp"
 #include "saltatlas/solanet/singleton_time_recorder.hpp"
 #include "saltatlas/solanet/solanet.hpp"
 

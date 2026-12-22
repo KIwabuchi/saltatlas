@@ -14,6 +14,13 @@
 #define SALTATLAS_SOLANET_CUVS
 #endif
 
+// Requires CUDA-aware MPI support for device MPI windows and MPI_Rget.
+// Define to 1 at compile time to receive directly into GPU buffers and expose
+// the GPU index to MPI. The source point store remains in host memory.
+#ifndef SALTATLAS_SOLANET_CUDA_GPU_DIRECT_MPI
+#define SALTATLAS_SOLANET_CUDA_GPU_DIRECT_MPI 0
+#endif
+
 #include <stddef.h>
 #include <unistd.h>
 #include <cstdlib>

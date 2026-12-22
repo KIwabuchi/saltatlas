@@ -23,6 +23,8 @@ if (SALTATLAS_USE_APU)
 endif()
 
 if (SALTATLAS_USE_CUVS)
+    option(SALTATLAS_SOLANET_CUDA_GPU_DIRECT_MPI
+           "Use CUDA device buffers for SOLANET MPI RMA" OFF)
     add_fe_typed_exe(run_cuvs_single_gpu_nndescent float)
     setup_cuvs_target(${target_name})
 
@@ -32,8 +34,12 @@ if (SALTATLAS_USE_CUVS)
     add_fe_typed_ygm_exe(run_solanet_cuda float)
     setup_cuvs_target(${target_name})
     target_link_libraries(${target_name} PRIVATE cuvs_utils)
+    target_compile_definitions(${target_name} PRIVATE
+        SALTATLAS_SOLANET_CUDA_GPU_DIRECT_MPI=$<BOOL:${SALTATLAS_SOLANET_CUDA_GPU_DIRECT_MPI}>)
 
     add_fe_typed_ygm_exe(run_solanet_cuda uint8_t)
     setup_cuvs_target(${target_name})
     target_link_libraries(${target_name} PRIVATE cuvs_utils)
+    target_compile_definitions(${target_name} PRIVATE
+        SALTATLAS_SOLANET_CUDA_GPU_DIRECT_MPI=$<BOOL:${SALTATLAS_SOLANET_CUDA_GPU_DIRECT_MPI}>)
 endif()

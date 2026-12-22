@@ -58,7 +58,11 @@ class driver {
   // the (device-resident) master index into the output kNNG.
   using host_index_nid_type  = raft_utils::h_matrix_type<id_type>;
   using host_index_dist_type = raft_utils::h_matrix_type<dist_type>;
+#if SALTATLAS_SOLANET_CUDA_GPU_DIRECT_MPI
+  using group_index_nid_type = index_nid_type;
+#else
   using group_index_nid_type = host_index_nid_type;
+#endif
 
   struct index_type {
     index_nid_type  nids;
@@ -85,10 +89,24 @@ class driver {
 
   ~driver() { reset(); }
 
+  void synchronize_device() { SOLANET_CUDA_CHECK(cudaDeviceSynchronize()); }
+
+#if SALTATLAS_SOLANET_CUDA_GPU_DIRECT_MPI
+  // Use the RMM pool, which owns most of the available device memory.
+  struct device_recv_buffer {
+    raft_utils::d_matrix_type<unsigned char> storage;
+    unsigned char* get() { return storage.data_handle(); }
+  };
+#endif
+
   // Allocate memory for receiving the point store and index data from other
   // ranks
   auto alloc_recv_buf(const size_t size_bytes) {
-#if defined(SALTATLAS_SOLANET_CUVS)
+#if SALTATLAS_SOLANET_CUDA_GPU_DIRECT_MPI
+    if (size_bytes == 0) return device_recv_buffer{};
+    return device_recv_buffer{
+        raft_utils::make_dev_matrix<unsigned char>(1, size_bytes, m_dev_res)};
+#elif defined(SALTATLAS_SOLANET_CUVS)
     return make_cuda_host_array<unsigned char>(size_bytes);
 #else
     return make_hip_array<unsigned char>(size_bytes);
@@ -178,7 +196,11 @@ class driver {
 
   void allocate_group_index_nids(group_index_nid_type& nids,
                                  const size_t n_rows, const size_t n_cols) {
+#if SALTATLAS_SOLANET_CUDA_GPU_DIRECT_MPI
+    nids = raft_utils::make_dev_matrix<id_type>(n_rows, n_cols, m_dev_res);
+#else
     nids = raft_utils::make_host_matrix<id_type>(n_rows, n_cols, m_host_res);
+#endif
   }
 
   void optimize_index(const index_view_type& index) {
@@ -191,11 +213,33 @@ class driver {
           "optimize_index requires valid neighbor ID and distance buffers.");
     }
 
+#if SALTATLAS_SOLANET_CUDA_GPU_DIRECT_MPI
+    // cuVS helpers::optimize only accepts host matrices.
+    const auto elements = index.size() * index.num_neighbors();
+    if (m_optimize_host_capacity < elements) {
+      m_optimize_host_nids = make_cuda_host_array<id_type>(elements);
+      m_optimize_host_capacity = elements;
+    }
+    auto* host_nids = m_optimize_host_nids.get();
+    const auto bytes = elements * sizeof(id_type);
+    synchronize_device();
+    SOLANET_CUDA_CHECK(cudaMemcpy(host_nids, index.neighbor_ids_data(),
+                                  bytes, cudaMemcpyDeviceToHost));
+    auto h_cagra_nids_view = raft_utils::make_host_matrix_view<id_type>(
+        host_nids, index.size(), index.num_neighbors());
+    cuvs::neighbors::cagra::helpers::optimize(m_dev_res, h_cagra_nids_view,
+                                              h_cagra_nids_view);
+    SOLANET_CUDA_CHECK(cudaMemcpyAsync(
+        const_cast<id_type*>(index.neighbor_ids_data()), host_nids, bytes,
+        cudaMemcpyHostToDevice, raft::resource::get_cuda_stream(m_dev_res)));
+    synchronize_device();
+#else
     auto h_cagra_nids_view = raft_utils::make_host_matrix_view<id_type>(
         const_cast<id_type*>(index.neighbor_ids_data()), index.size(),
         index.num_neighbors());
     cuvs::neighbors::cagra::helpers::optimize(m_dev_res, h_cagra_nids_view,
                                               h_cagra_nids_view);
+#endif
   }
 
   void update_index(const index_view_type& candidates,
@@ -334,6 +378,7 @@ class driver {
     }
 
     // Reuse the device memory for target points if possible.
+#if !SALTATLAS_SOLANET_CUDA_GPU_DIRECT_MPI
     if (m_target_points.n_rows() < trg_pstore.size() ||
         m_target_points.n_cols() != trg_pstore.dims()) {
       m_target_points.reset();
@@ -358,14 +403,26 @@ class driver {
                              trg_index.neighbor_ids_data(), trg_index.size(),
                              trg_index.num_neighbors()),
                          m_dev_res);
+#endif
 
     saltatlas::rec_time().stop();
 
     const auto queries   = slntrft::make_const_matrix_view(m_local_queries);
     const auto n_queries = queries.extent(0);
+#if SALTATLAS_SOLANET_CUDA_GPU_DIRECT_MPI
+    const auto local_trg_pstore_view = slntrft::make_const_matrix_view(
+        slntrft::make_dev_matrix_view(trg_pstore.data(), trg_pstore.size(),
+                                      trg_pstore.dims()));
+    const auto local_trg_index_view = slntrft::make_const_matrix_view(
+        slntrft::make_dev_matrix_view(trg_index.neighbor_ids_data(),
+                                      trg_index.size(),
+                                      trg_index.num_neighbors()));
+#else
     const auto local_trg_pstore_view = slntrft::make_const_matrix_view(
         slntrft::make_dev_matrix_view(m_target_points.data_handle(),
                                       trg_pstore.size(), trg_pstore.dims()));
+    const auto local_trg_index_view = slntrft::make_const_matrix_view(m_target_index);
+#endif
 
     if (m_query_result_nids.extent(0) != n_queries ||
         m_query_result_nids.extent(1) != static_cast<size_t>(query_k)) {
@@ -393,7 +450,7 @@ class driver {
     saltatlas::rec_time().start("Const-cagra-index");
     using cagra_index_t       = cuvs::neighbors::cagra::index<fe_type, id_type>;
     cagra_index_t cagra_index = priv_const_cagra_index(
-        local_trg_pstore_view, slntrft::make_const_matrix_view(m_target_index));
+        local_trg_pstore_view, local_trg_index_view);
     raft::resource::sync_stream(m_dev_res);
     saltatlas::rec_time().stop();
 
@@ -464,6 +521,10 @@ class driver {
   const fe_type*                    m_cached_query_ptr{nullptr};
   slntrft::d_matrix_type<fe_type>   m_target_points;
   slntrft::d_matrix_type<id_type>   m_target_index;
+#if SALTATLAS_SOLANET_CUDA_GPU_DIRECT_MPI
+  cuda_host_unique_ptr<id_type> m_optimize_host_nids;
+  size_t m_optimize_host_capacity{0};
+#endif
 };
 
 }  // namespace saltatlas::solanet::cuvs_nn

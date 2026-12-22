@@ -348,12 +348,19 @@ class basic_solanet_engine {
     spdlog::trace("Create MPI Wins for index");
     decltype(m_nn_driver.alloc_recv_buf(1)) nid_recev_buf;
 #ifdef SALTATLAS_SOLANET_CUVS
+#if SALTATLAS_SOLANET_CUDA_GPU_DIRECT_MPI
+    m_nn_driver.synchronize_device();
+    auto index_comm = priv_create_mpi_win_for_index(
+        local_index_obj.nids.data_handle(),
+        local_index_obj.nids.size() * sizeof(id_type));
+#else
     nid_recev_buf = m_nn_driver.alloc_recv_buf(local_index_obj.nids.size() *
                                                sizeof(id_type));
     m_nn_driver.copy_index_nids_to_host(
         local_index_obj, reinterpret_cast<id_type*>(nid_recev_buf.get()));
     auto index_comm = priv_create_mpi_win_for_index(
         nid_recev_buf.get(), local_index_obj.nids.size() * sizeof(id_type));
+#endif
 #else
     auto index_comm = priv_create_mpi_win_for_index(
         local_index_obj.nids.data(),
@@ -379,6 +386,10 @@ class basic_solanet_engine {
     m_comm.barrier();
     rec_time().stop();
 
+    // All peers have finished reading this graph. Release its MPI registration
+    // before the offset kernel writes to the allocation.
+    index_comm.free();
+
     {
       spdlog::trace("Generate master index");
       const int group_size       = m_comm.size() / refine_final_n_groups;
@@ -394,7 +405,9 @@ class basic_solanet_engine {
 
     // Recreate MPI win for the merged index for the final refinement step.
     rec_time().start("Setup-rdma-group-index");
-    index_comm.free();
+#if defined(SALTATLAS_SOLANET_CUVS) && SALTATLAS_SOLANET_CUDA_GPU_DIRECT_MPI
+    m_nn_driver.synchronize_device();
+#endif
     auto group_index_comm = priv_create_mpi_win_for_index(
         group_index_nids.data(), group_index_nids.size() * sizeof(id_type));
     rec_time().stop();
@@ -517,9 +530,16 @@ class basic_solanet_engine {
       rec_time().stop();
 
 #ifdef SALTATLAS_SOLANET_CUVS
+#if SALTATLAS_SOLANET_CUDA_GPU_DIRECT_MPI
+      // MPI must not read the graph until the update kernel has finished.
+      m_nn_driver.synchronize_device();
+#else
       m_nn_driver.copy_index_nids_to_host(local_index_obj, nid_recev_buf);
-      index_comm.sync();
 #endif
+#endif
+      // Publish the updated index to the MPI window before peers read it in
+      // the next merge level. The APU backend updates this buffer as well.
+      index_comm.sync();
 
       rec_time().start("Wait-for-all-bt-merge");
       m_comm.barrier();
@@ -567,6 +587,17 @@ class basic_solanet_engine {
 
         const auto mem_size =
             m_split_sizes[trg_rank] * index_k * sizeof(id_type);
+#if defined(SALTATLAS_SOLANET_CUVS) && SALTATLAS_SOLANET_CUDA_GPU_DIRECT_MPI
+        if (trg_rank == m_comm.rank()) {
+          // A local device copy avoids MPI's host-oriented self Rget path.
+          if (mem_size != 0) {
+            SOLANET_CUDA_CHECK(cudaMemcpy(recv_buf,
+                                          local_index_obj.nids.data_handle(),
+                                          mem_size, cudaMemcpyDeviceToDevice));
+          }
+          continue;
+        }
+#endif
         single_index_comm.async_get(recv_buf, mem_size, trg_rank);
       }
       rec_time().stop();
